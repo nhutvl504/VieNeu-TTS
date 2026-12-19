@@ -25,7 +25,16 @@ class Pacing:
     event_lead: float = 0.15
     min_rate: float = 0.85
     max_rate: float = 1.18
-    edge_pad: float = 0.06
+    edge_pad: float = 0.06           # (giu de tuong thich) khong con dung de chen im lang tuyet doi
+    head_keep: float = 0.04          # giu 40ms truoc tieng dau cau, fade-in 15ms
+    tail_keep: float = 0.35          # giu duoi tat dan 350ms sau tieng cuoi cau (ElevenLabs: ~340ms)
+    head_fade: float = 0.015
+    room_tone_db: Optional[float] = -72.0   # nen phong RMS dBFS (ElevenLabs ~ -72); None = tat
+    micro_breath_db: Optional[float] = -52.0  # hoi tho nhe truoc doan moi khi nghi >= micro_breath_min_gap; None = tat
+    micro_breath_duration: float = 0.35
+    micro_breath_min_gap: float = 0.45
+    room_reverb_db: Optional[float] = None  # muc tieng vang phong nho (dB so voi tieng goc), vd -22; None = tat
+    room_rt60: float = 0.35                 # thoi gian vang (giay)
     max_inner_silence: float = 0.45  # khoang lang trong cau dai hon muc nay se bi rut
     keep_inner_silence: float = 0.34
     trim_rel_db: float = -38.0       # nguong im lang so voi dinh cua cau
@@ -55,19 +64,22 @@ class NarrationResult:
 
 
 def tighten(w: np.ndarray, sr: int, p: Pacing = Pacing()) -> np.ndarray:
-    """Cat im lang dau/cuoi cau (chua ``edge_pad``) va rut khoang lang trong cau qua dai."""
+    """Bo im lang thua dau/cuoi cau nhung GIU duoi tat dan tu nhien (``tail_keep``) va fade mem;
+    rut khoang lang trong cau qua dai (co fade 10ms o cho cat). Khong chen im lang tuyet doi."""
+    w = np.asarray(w, dtype=np.float32)
     hop = max(int(sr * 0.01), 1)
     n = len(w) // hop
     if n == 0:
-        return w.astype(np.float32)
+        return w
     fr = w[: n * hop].reshape(n, hop)
     db = 20 * np.log10(np.sqrt((fr ** 2).mean(1)) + 1e-9)
     act = db > (db.max() + p.trim_rel_db)
     idx = np.where(act)[0]
     if len(idx) == 0:
-        return w.astype(np.float32)
-    out, i = [], int(idx[0])
-    last = int(idx[-1])
+        return w
+    first, last = int(idx[0]), int(idx[-1])
+    out = []
+    i = first
     while i <= last:
         j = i
         if act[i]:
@@ -78,11 +90,56 @@ def tighten(w: np.ndarray, sr: int, p: Pacing = Pacing()) -> np.ndarray:
             while j <= last and not act[j]:
                 j += 1
             run = (j - i) * hop
-            keep = int(p.keep_inner_silence * sr) if run > p.max_inner_silence * sr else run
-            out.append(w[i * hop: i * hop + keep])
+            if run > p.max_inner_silence * sr:
+                keep = int(p.keep_inner_silence * sr)
+                h = keep // 2
+                f = min(int(0.01 * sr), h)
+                a_, b_ = w[i * hop: i * hop + h].copy(), w[j * hop - (keep - h): j * hop].copy()
+                if f:
+                    a_[-f:] *= np.linspace(1, 0, f)
+                    b_[:f] *= np.linspace(0, 1, f)
+                out.append(np.concatenate([a_, b_]))
+            else:
+                out.append(w[i * hop: j * hop])
         i = j
-    pad = np.zeros(int(p.edge_pad * sr), dtype=np.float32)
-    return np.concatenate([pad, *out, pad]).astype(np.float32)
+    h0 = max(first * hop - int(p.head_keep * sr), 0)
+    head = w[h0: first * hop].copy()
+    t0 = (last + 1) * hop
+    tail = w[t0: t0 + int(p.tail_keep * sr)].copy()
+    if len(tail) < int(p.tail_keep * sr):  # engine cat som: bu im lang ngan de fade het
+        tail = np.concatenate([tail, np.zeros(int(p.tail_keep * sr) - len(tail), np.float32)])
+    tail *= np.cos(np.linspace(0, np.pi / 2, len(tail))) ** 2
+    y = np.concatenate([head, *out, tail]).astype(np.float32)
+    f = min(int(p.head_fade * sr), len(y))
+    y[:f] *= np.linspace(0, 1, f)
+    return y
+
+
+def room_reverb(x: np.ndarray, sr: int, wet_db: float = -22.0, rt60: float = 0.35, seed: int = 5) -> np.ndarray:
+    """Tieng vang phong nho tong hop (nhieu tat dan theo RT60, loc thap 6kHz), tron nhe vao tieng kho.
+    Dung chung 1 'phong' cho moi cau -> cac cau nghe nhu thu cung mot cho."""
+    from scipy.signal import butter, fftconvolve, sosfilt
+    n = int(sr * rt60 * 1.2)
+    rng = np.random.default_rng(seed)
+    t = np.arange(n) / sr
+    ir = rng.standard_normal(n) * 10 ** (-3 * t / rt60)
+    ir = sosfilt(butter(2, 6000, btype="low", fs=sr, output="sos"), ir)
+    ir[: int(0.008 * sr)] = 0.0                       # tre 8ms truoc phan xa dau
+    ir /= np.sqrt((ir ** 2).sum()) + 1e-12
+    wet = fftconvolve(x, ir)[: len(x)]
+    return (x + wet * 10 ** (wet_db / 20)).astype(np.float32)
+
+
+def room_tone(n: int, sr: int, level_db: float = -72.0, seed: int = 11) -> np.ndarray:
+    """Nen phong: nhieu tao hinh theo pho octave do tu khoang nghi ElevenLabs (phang 125Hz-4kHz, tut tren 8kHz)."""
+    centers = np.array([63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000], float)
+    gains_db = np.array([-9.2, -0.6, -5.5, -4.9, -5.0, 0.0, -1.8, -10.2, -19.6])
+    rng = np.random.default_rng(seed)
+    X = np.fft.rfft(rng.standard_normal(n))
+    f = np.fft.rfftfreq(n, 1 / sr)
+    g = np.interp(np.log2(np.maximum(f, 20)), np.log2(centers), gains_db)
+    x = np.fft.irfft(X * 10 ** (g / 20) / np.sqrt(np.maximum(f, 20) / 1000) ** 0, n)
+    return (x / (np.sqrt((x ** 2).mean()) + 1e-12) * 10 ** (level_db / 20)).astype(np.float32)
 
 
 # Tham so fit theo tieng hit trong ban ElevenLabs (xem prosody_eval.breath_distance): sai so pho+bao ngoai 4.5 dB,
@@ -189,7 +246,7 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
             title: str = "", default=DEFAULT_STATE, pacing: Optional[Pacing] = None,
             timeline: Optional[Sequence[Timing]] = None, sample_rate: Optional[int] = None,
             variants: Optional[Dict[str, str]] = None, auto_variants: bool = True,
-            timbre: Union[str, float] = "base", join_line: bool = True) -> NarrationResult:
+            timbre: Union[str, float] = 0.5, join_line: bool = True) -> NarrationResult:
     """Doc ``text`` (co tag) bang ``tts`` va tra ve audio da dat nhip.
 
     ``voice``: ten preset (``"Quang Toản"``), dict giong, hoac None (giong mac dinh).
@@ -197,8 +254,9 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
     ``variants``: ``{"happy": "Ten giong happy", ...}`` - tag trang thai doi sang giong clone tu ref co cam xuc do.
     ``auto_variants``: neu bat, tu tim giong ten ``"<voice>/<state>"`` (vd ``"Quang Toản/happy"``). Cau co bien the dung
     giong do voi toc do 1.0 (ref da mang nhip va cao do); thieu bien the thi roi ve doi toc do + temperature.
-    ``timbre``: ``"base"`` (mac dinh) giu am sac giong goc cho cau bien the; ``"variant"`` dung am sac cua ref;
-    so trong [0, 1] tron giua hai (vd 0.5).
+    ``timbre``: 0.5 (mac dinh) tron deu am sac goc va bien the - do tren Phan 2: am sac nhay giua cau ngang
+    ElevenLabs ma van giu cao do cam xuc; ``"base"`` giu am sac goc (dong nhat nhat, cam xuc nhe hon);
+    ``"variant"`` dung nguyen am sac cua ref. Khuyen dung KHONG kem ``timeline`` (keo gian toc do lam am sac nhay hon).
     ``join_line``: sinh MOT LAN cac cau lien tiep cung dong va cung giong (ngu dieu lien mach, khong nghe nhu ghep).
     """
     pc = pacing or Pacing()
@@ -263,6 +321,10 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
         y = _rms_norm(change_speed(w, rate), pc.target_rms_db)
         if u.breath and i > 0:
             chunks.append((breath_at, synth_breath(sr, pc.breath_duration, pc.breath_level_db)))
+        elif (pc.micro_breath_db is not None and i > 0 and u.paragraph_start and not u.events
+              and start - cursor >= pc.micro_breath_min_gap):
+            mb = synth_breath(sr, pc.micro_breath_duration, pc.micro_breath_db, seed=100 + i)
+            chunks.append((max(start - pc.micro_breath_duration - 0.08, cursor + 0.05), mb))
         chunks.append((start, y))
         cursor = start + len(y) / sr
 
@@ -273,4 +335,9 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
         if s0 + len(a) > len(canvas):
             canvas = np.pad(canvas, (0, s0 + len(a) - len(canvas)))
         canvas[s0:s0 + len(a)] += a
+    if pc.room_reverb_db is not None:
+        canvas = np.concatenate([canvas, np.zeros(int(pc.room_rt60 * sr), np.float32)])
+        canvas = room_reverb(canvas, sr, pc.room_reverb_db, pc.room_rt60)
+    if pc.room_tone_db is not None:
+        canvas += room_tone(len(canvas), sr, pc.room_tone_db)
     return NarrationResult(audio=canvas, sample_rate=sr, units=pl.units, removed_tags=pl.removed, variants_used=used)

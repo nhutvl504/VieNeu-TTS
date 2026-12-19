@@ -72,7 +72,8 @@ def test_narrate_breath_adds_gap():
 def test_narrate_timeline_places_sentences_at_reference_starts():
     tts = FakeTTS()
     tl = [Timing(0.0, 1.2), Timing(3.0, 4.2)]
-    r = narrate(tts, "Câu một. Câu hai.", voice="v", timeline=tl, join_line=False)
+    r = narrate(tts, "Câu một. Câu hai.", voice="v", timeline=tl, join_line=False,
+                pacing=Pacing(room_tone_db=None, micro_breath_db=None))
     a = r.audio
     assert abs(len(a) / SR - (4.2 + Pacing().tail)) < 0.6
     first_active = np.where(np.abs(a) > 1e-3)[0]
@@ -116,7 +117,7 @@ def test_auto_variants_can_be_disabled():
 
 def test_variant_keeps_base_timbre_by_default():
     tts = FakeTTS(presets=["G", "G/happy"])
-    narrate(tts, "[happy] Vui quá.", voice="G")
+    narrate(tts, "[happy] Vui quá.", voice="G", timbre="base")
     v = tts.calls[0][1]
     assert v["speaker_emb"] == "emb-G" and v["codes"] == "codes-G/happy"   # am sac goc + ngu dieu bien the
     tts2 = FakeTTS(presets=["G", "G/happy"])
@@ -150,3 +151,35 @@ def test_timbre_blend_mixes_embeddings_and_validates():
     assert e[0] == pytest.approx(e[1]) and np.linalg.norm(e) == pytest.approx(1.0, rel=1e-5)
     with pytest.raises(ValueError):
         narrate(EmbTTS(presets=["G"]), "Câu.", voice="G", timbre=2)
+
+
+def test_tighten_keeps_natural_tail_with_fade():
+    p = Pacing()
+    t = np.arange(int(0.5 * SR)) / SR
+    tone = (0.3 * np.sin(2 * np.pi * 180 * t)).astype(np.float32)
+    decay = (0.3 * np.sin(2 * np.pi * 180 * t) * np.exp(-t / 0.08)).astype(np.float32)  # duoi tat dan
+    w = np.concatenate([np.zeros(SR // 2, np.float32), tone, decay, np.zeros(SR, np.float32)])
+    out = tighten(w, SR, p)
+    tail = out[-int(p.tail_keep * SR):]
+    assert np.abs(tail[: int(0.05 * SR)]).max() > 1e-3       # duoi tat dan van tiep tuc, khong ve 0 dot ngot
+    assert np.abs(out[-int(0.01 * SR):]).max() < 1e-3        # fade het o cuoi
+
+
+def test_room_tone_fills_gaps_without_digital_silence():
+    r = narrate(FakeTTS(), "Câu một.\nCâu hai.", voice="v")
+    a = r.audio
+    hop = int(0.01 * SR)
+    fr = a[: len(a) // hop * hop].reshape(-1, hop)
+    db = 20 * np.log10(np.sqrt((fr ** 2).mean(1)) + 1e-12)
+    assert (db < -100).mean() == 0.0
+    assert -80 < np.median(db[db < -60]) < -64
+
+
+def test_room_reverb_extends_tail_only_when_enabled():
+    from vieneu_utils.narration import room_reverb
+    x = np.zeros(SR, np.float32); x[1000] = 1.0
+    y = room_reverb(x, SR, -20.0, 0.35)
+    assert y[1000] == pytest.approx(1.0) and np.abs(y[1000 + int(0.05 * SR):]).max() > 1e-4
+    a = narrate(FakeTTS(), "Câu.", voice="v").audio
+    b = narrate(FakeTTS(), "Câu.", voice="v", pacing=Pacing(room_reverb_db=-22.0)).audio
+    assert len(b) > len(a)
