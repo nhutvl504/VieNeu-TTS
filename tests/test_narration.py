@@ -204,7 +204,8 @@ def test_shouting_variant_uses_full_variant_timbre_by_default():
             return {"name": name, "speaker_emb": e, "codes": f"codes-{name}"}
     tts = EmbTTS(presets=["G", "G/shouting", "G/happy"])
     narrate(tts, "[shouting] Đứng lại!\n[happy] Vui quá.", voice="G")
-    assert np.allclose(tts.calls[0][1]["speaker_emb"], [0.0, 1.0])      # la het: nguyen am sac bien the
+    e0 = tts.calls[0][1]["speaker_emb"]
+    assert e0[1] > e0[0] * 5                                             # la het: nghieng manh ve bien the (0.85)
     e = tts.calls[1][1]["speaker_emb"]
     assert e[0] == pytest.approx(e[1])                                   # happy: tron 0.5 nhu mac dinh
     tts2 = EmbTTS(presets=["G", "G/shouting"])

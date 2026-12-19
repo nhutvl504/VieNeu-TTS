@@ -236,9 +236,11 @@ def _timbre_weight(timbre: Union[str, float]) -> float:
     return w
 
 
-# Trang thai can doi am sac manh (do tren 4 cau la het moi: bien the tron 0.5 chi +3.7 ban cung,
-# dung nguyen bien the +8.5 ban cung va +4.6 dB, muc tieu ElevenLabs +15.7 / +4.7 dB).
-DEFAULT_TIMBRE_OVERRIDES: Dict[str, Union[str, float]] = {"shouting": 1.0, "shouts": 1.0}
+# Am sac rieng theo trang thai. La het: quet w tren 4 cau moi (samples/shout_timbre.py, shout_vs_el.py):
+#   w=0.5  +3.6 bc, giong-voi-giong-thuong cos 0.81 | w=0.85 +8.6 bc, cos 0.68 | w=1.0 +9.8 bc, cos 0.63
+#   ElevenLabs tu la het cung lech: +16.1 bc, cos 0.51. w=0.85 giong cau la het ElevenLabs nhat (cos 0.63) va
+#   it lech giong goc hon w=1.0. Doi cao do them sau khi sinh lam do giong sup (cos 0.23-0.34) nen khong dung.
+DEFAULT_TIMBRE_OVERRIDES: Dict[str, Union[str, float]] = {"shouting": 0.85, "shouts": 0.85}
 
 
 def _variant_voice(tts: Any, vname: str, base: Any, w: float) -> Any:
