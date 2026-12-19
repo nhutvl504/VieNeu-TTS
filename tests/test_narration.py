@@ -10,8 +10,12 @@ class FakeTTS:
     """Tra ve 1 am 180Hz dai theo so ky tu, kem 0.5s im lang hai dau va 0.8s lang giua cau."""
     sample_rate = SR
 
-    def __init__(self):
+    def __init__(self, presets=()):
         self.calls = []
+        self.presets = list(presets)
+
+    def list_preset_voices(self):
+        return [(f"desc {p}", p) for p in self.presets]
 
     def get_preset_voice(self, name=None):
         return {"name": name}
@@ -78,3 +82,31 @@ def test_narrate_timeline_places_sentences_at_reference_starts():
 def test_narrate_timeline_length_mismatch_raises():
     with pytest.raises(ValueError):
         narrate(FakeTTS(), "Một. Hai. Ba.", timeline=[Timing(0, 1)])
+
+
+def test_auto_variant_used_for_state_tag_with_neutral_rate_and_temp():
+    tts = FakeTTS(presets=["Giong", "Giong/happy"])
+    r = narrate(tts, "[happy] Vui quá.\nBình thường.", voice="Giong")
+    assert tts.calls[0][1] == {"name": "Giong/happy"}      # cau happy dung giong bien the
+    assert tts.calls[0][2] == 0.7                          # temperature mac dinh, khong phai 0.9
+    assert tts.calls[1][1] == {"name": "Giong"}
+    assert r.variants_used == {0: "Giong/happy"}
+
+
+def test_explicit_variants_override_and_missing_variant_falls_back():
+    tts = FakeTTS(presets=["Giong", "Ref_vui"])
+    narrate(tts, "[happy] Vui quá.\n[sad] Buồn quá.", voice="Giong", variants={"happy": "Ref_vui", "sad": "Khong_co"})
+    assert tts.calls[0][1] == {"name": "Ref_vui"}
+    assert tts.calls[1][1] == {"name": "Giong"} and tts.calls[1][2] == 0.7  # sad: roi ve doi toc do/temperature (0.7)
+
+
+def test_variant_sentence_keeps_natural_pace():
+    with_var = narrate(FakeTTS(presets=["G", "G/happy"]), "[happy] Cùng một câu nói.", voice="G").audio
+    without = narrate(FakeTTS(presets=["G"]), "[happy] Cùng một câu nói.", voice="G").audio
+    assert len(with_var) > len(without)  # khong bi nen nhanh 1.06x khi da co ref mang nhip
+
+
+def test_auto_variants_can_be_disabled():
+    tts = FakeTTS(presets=["G", "G/happy"])
+    narrate(tts, "[happy] Vui quá.", voice="G", auto_variants=False)
+    assert tts.calls[0][1] == {"name": "G"}

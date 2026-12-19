@@ -56,3 +56,8 @@ def test_sentence_split_matches_punctuation():
 def test_clean_text():
     t, removed = clean_text("[happy] Chào [chuckles] bạn [xyz]!")
     assert "[" not in t.replace("[cười]", "") and "[cười]" in t and removed == ["xyz"]
+
+
+def test_unit_records_active_state_name():
+    p = plan("[thoughtful] Một. [happy] Hai.\nBa.")
+    assert [u.state for u in p.units] == ["thoughtful", "happy", None]

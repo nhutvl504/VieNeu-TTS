@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 EVENT_TAGS: Dict[str, str] = {
     "chuckles": "[cười]", "chuckle": "[cười]", "laughs": "[cười]", "laugh": "[cười]",
@@ -54,6 +54,7 @@ class Unit:
     breath: bool = False
     is_dialogue: bool = False
     paragraph_start: bool = False
+    state: Optional[str] = None  # ten tag trang thai dang hieu luc ("happy", ...), dung de chon bien the giong
 
 
 @dataclass
@@ -82,6 +83,7 @@ def plan(text: str, default: Tuple[float, float] = DEFAULT_STATE, title: str = "
         is_dialogue = bool(_DIALOGUE_RE.match(line))
         line = _DIALOGUE_RE.sub("", line, count=1)
         rate, temp = default
+        state_name: Optional[str] = None
         pending_pause, pending_breath = 0.0, False
         first = True
         for sent in split_sentences(line):
@@ -99,6 +101,7 @@ def plan(text: str, default: Tuple[float, float] = DEFAULT_STATE, title: str = "
                     events.append(tag)
                 elif tag in STATE_TAGS:
                     rate, temp = STATE_TAGS[tag]
+                    state_name = tag
                 elif tag in PAUSE_TAGS:
                     pending_pause = max(pending_pause, PAUSE_TAGS[tag])
                     pending_breath = pending_breath or tag in BREATH_TAGS
@@ -109,7 +112,7 @@ def plan(text: str, default: Tuple[float, float] = DEFAULT_STATE, title: str = "
                 continue
             units.append(Unit(text=out, rate=rate, temperature=temp, events=events,
                               pause_before=pending_pause, breath=pending_breath,
-                              is_dialogue=is_dialogue, paragraph_start=first))
+                              is_dialogue=is_dialogue, paragraph_start=first, state=state_name))
             pending_pause, pending_breath, first = 0.0, False, False
     return Plan(units=units, removed=removed)
 

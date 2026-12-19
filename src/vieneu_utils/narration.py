@@ -49,6 +49,7 @@ class NarrationResult:
     sample_rate: int
     units: List[Unit] = field(default_factory=list)
     removed_tags: List[str] = field(default_factory=list)
+    variants_used: Dict[int, str] = field(default_factory=dict)  # chi so cau -> ten giong bien the da dung
 
 
 def tighten(w: np.ndarray, sr: int, p: Pacing = Pacing()) -> np.ndarray:
@@ -117,13 +118,36 @@ def _resolve_voice(tts: Any, voice: Union[None, str, Dict[str, Any]]) -> Any:
     return tts.get_preset_voice(voice)  # ten preset, hoac None -> giong mac dinh
 
 
+def _preset_ids(tts: Any) -> set:
+    try:
+        return {vid for _, vid in tts.list_preset_voices()}
+    except Exception:
+        return set()
+
+
+def _pick_variant(voice: Union[None, str, Dict[str, Any]], state: Optional[str],
+                  variants: Optional[Dict[str, str]], auto: bool, available: set) -> Optional[str]:
+    """Ten giong bien the cho trang thai ``state``: uu tien ``variants`` ro rang, roi toi quy uoc ``"<giong>/<state>"``."""
+    if not state:
+        return None
+    if variants and variants.get(state) in available:
+        return variants[state]
+    if auto and isinstance(voice, str) and f"{voice}/{state}" in available:
+        return f"{voice}/{state}"
+    return None
+
+
 def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None, *,
             title: str = "", default=DEFAULT_STATE, pacing: Optional[Pacing] = None,
-            timeline: Optional[Sequence[Timing]] = None, sample_rate: Optional[int] = None) -> NarrationResult:
+            timeline: Optional[Sequence[Timing]] = None, sample_rate: Optional[int] = None,
+            variants: Optional[Dict[str, str]] = None, auto_variants: bool = True) -> NarrationResult:
     """Doc ``text`` (co tag) bang ``tts`` va tra ve audio da dat nhip.
 
     ``voice``: ten preset (``"Quang Toản"``), dict giong, hoac None (giong mac dinh).
     ``timeline``: tuy chon, phai cung so cau voi ``plan(text, title=title).units``.
+    ``variants``: ``{"happy": "Ten giong happy", ...}`` - tag trang thai doi sang giong clone tu ref co cam xuc do.
+    ``auto_variants``: neu bat, tu tim giong ten ``"<voice>/<state>"`` (vd ``"Quang Toản/happy"``). Cau co bien the dung
+    giong do voi toc do 1.0 (ref da mang nhip va cao do); thieu bien the thi roi ve doi toc do + temperature.
     """
     pc = pacing or Pacing()
     sr = int(sample_rate or getattr(tts, "sample_rate", 48000))
@@ -131,11 +155,19 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
     if timeline is not None and len(timeline) != len(pl.units):
         raise ValueError(f"timeline co {len(timeline)} cau nhung van ban co {len(pl.units)} cau")
     v = _resolve_voice(tts, voice)
+    available = _preset_ids(tts) if (variants or auto_variants) else set()
+    used: Dict[int, str] = {}
 
     chunks: List[tuple] = []  # (start_sample, audio)
     cursor = 0.0
     for i, u in enumerate(pl.units):
-        w = tighten(np.asarray(tts.infer(text=u.text, voice=v, temperature=u.temperature), dtype=np.float32), sr, pc)
+        vname = _pick_variant(voice, u.state, variants, auto_variants, available)
+        if vname:
+            used[i] = vname
+            uv, temp, urate = tts.get_preset_voice(vname), default[1], 1.0
+        else:
+            uv, temp, urate = v, u.temperature, u.rate
+        w = tighten(np.asarray(tts.infer(text=u.text, voice=uv, temperature=temp), dtype=np.float32), sr, pc)
         nat = len(w) / sr
         if timeline is not None:
             tm = timeline[i]
@@ -147,7 +179,7 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
             prev_end = timeline[i - 1].end if i else 0.0
             breath_at = prev_end + max((tm.start - prev_end - pc.breath_duration) / 2, 0.2)
         else:
-            rate = float(np.clip(u.rate, pc.min_rate, pc.max_rate))
+            rate = float(np.clip(urate, pc.min_rate, pc.max_rate))
             if i == 0:
                 gap = 0.0
             elif u.breath:
@@ -170,4 +202,4 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
         if s0 + len(a) > len(canvas):
             canvas = np.pad(canvas, (0, s0 + len(a) - len(canvas)))
         canvas[s0:s0 + len(a)] += a
-    return NarrationResult(audio=canvas, sample_rate=sr, units=pl.units, removed_tags=pl.removed)
+    return NarrationResult(audio=canvas, sample_rate=sr, units=pl.units, removed_tags=pl.removed, variants_used=used)
