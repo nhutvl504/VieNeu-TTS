@@ -194,3 +194,20 @@ def test_prosody_tag_changes_level_and_pitch_shift_is_capped(monkeypatch):
     soft = narrate(FakeTTS(), "[tenderly] Chúc mừng!", voice="v", pacing=Pacing(room_tone_db=None, micro_breath_db=None)).audio
     assert np.sqrt((loud ** 2).mean()) > np.sqrt((soft ** 2).mean())
     assert seen[0] == 3.0                       # +15.7 bi kep ve max_pitch_shift
+
+
+
+def test_shouting_variant_uses_full_variant_timbre_by_default():
+    class EmbTTS(FakeTTS):
+        def get_preset_voice(self, name=None):
+            e = np.array([1.0, 0.0], np.float32) if name == "G" else np.array([0.0, 1.0], np.float32)
+            return {"name": name, "speaker_emb": e, "codes": f"codes-{name}"}
+    tts = EmbTTS(presets=["G", "G/shouting", "G/happy"])
+    narrate(tts, "[shouting] Đứng lại!\n[happy] Vui quá.", voice="G")
+    assert np.allclose(tts.calls[0][1]["speaker_emb"], [0.0, 1.0])      # la het: nguyen am sac bien the
+    e = tts.calls[1][1]["speaker_emb"]
+    assert e[0] == pytest.approx(e[1])                                   # happy: tron 0.5 nhu mac dinh
+    tts2 = EmbTTS(presets=["G", "G/shouting"])
+    narrate(tts2, "[shouting] Đứng lại!", voice="G", timbre_overrides={})
+    e2 = tts2.calls[0][1]["speaker_emb"]
+    assert e2[0] == pytest.approx(e2[1])

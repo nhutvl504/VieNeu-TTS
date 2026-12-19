@@ -236,6 +236,11 @@ def _timbre_weight(timbre: Union[str, float]) -> float:
     return w
 
 
+# Trang thai can doi am sac manh (do tren 4 cau la het moi: bien the tron 0.5 chi +3.7 ban cung,
+# dung nguyen bien the +8.5 ban cung va +4.6 dB, muc tieu ElevenLabs +15.7 / +4.7 dB).
+DEFAULT_TIMBRE_OVERRIDES: Dict[str, Union[str, float]] = {"shouting": 1.0, "shouts": 1.0}
+
+
 def _variant_voice(tts: Any, vname: str, base: Any, w: float) -> Any:
     """Giong cho cau co bien the: lay ``codes`` (mau ngu dieu) cua ref cam xuc; am sac (speaker_emb) tron
     ``(1-w)*goc + w*bien_the``. w=0 giu nguyen am sac goc (dong nhat nhat), w=1 dung nguyen bien the
@@ -260,7 +265,8 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
             title: str = "", default=DEFAULT_STATE, pacing: Optional[Pacing] = None,
             timeline: Optional[Sequence[Timing]] = None, sample_rate: Optional[int] = None,
             variants: Optional[Dict[str, str]] = None, auto_variants: bool = True,
-            timbre: Union[str, float] = 0.5, join_line: bool = True) -> NarrationResult:
+            timbre: Union[str, float] = 0.5, join_line: bool = True,
+            timbre_overrides: Optional[Dict[str, Union[str, float]]] = None) -> NarrationResult:
     """Doc ``text`` (co tag) bang ``tts`` va tra ve audio da dat nhip.
 
     ``voice``: ten preset (``"Quang Toản"``), dict giong, hoac None (giong mac dinh).
@@ -271,10 +277,12 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
     ``timbre``: 0.5 (mac dinh) tron deu am sac goc va bien the - do tren Phan 2: am sac nhay giua cau ngang
     ElevenLabs ma van giu cao do cam xuc; ``"base"`` giu am sac goc (dong nhat nhat, cam xuc nhe hon);
     ``"variant"`` dung nguyen am sac cua ref. Khuyen dung KHONG kem ``timeline`` (keo gian toc do lam am sac nhay hon).
+    ``timbre_overrides``: am sac rieng theo trang thai, mac dinh ``DEFAULT_TIMBRE_OVERRIDES`` (la het = 1.0).
     ``join_line``: sinh MOT LAN cac cau lien tiep cung dong va cung giong (ngu dieu lien mach, khong nghe nhu ghep).
     """
     pc = pacing or Pacing()
     tw = _timbre_weight(timbre)
+    tov = {k: _timbre_weight(v) for k, v in (DEFAULT_TIMBRE_OVERRIDES if timbre_overrides is None else timbre_overrides).items()}
     sr = int(sample_rate or getattr(tts, "sample_rate", 48000))
     pl = plan(text, default=default, title=title)
     if timeline is not None and len(timeline) != len(pl.units):
@@ -289,7 +297,7 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
         vname = _pick_variant(voice, u.state, variants, auto_variants, available)
         if vname:
             used[i] = vname
-            picks.append((vname, _variant_voice(tts, vname, v, tw), default[1], 1.0, 0.0, u.gain_db))
+            picks.append((vname, _variant_voice(tts, vname, v, tov.get(u.state, tw)), default[1], 1.0, 0.0, u.gain_db))
         else:
             picks.append((None, v, u.temperature, u.rate, u.pitch_st, u.gain_db))
 
