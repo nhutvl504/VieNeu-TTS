@@ -9,8 +9,8 @@ Dạy model hai loại token trong chuỗi phoneme, dùng lại slot cảm xúc 
 | Sự kiện | tại chỗ xảy ra | `... <|emotion_4|> ...` = thì thầm/khóc | `emotion_0`, `emotion_4` (+ slot thêm nếu mở rộng vocab) |
 | Trạng thái | đầu đoạn, có hiệu lực tới token trạng thái kế tiếp | `<|state_happy|> câu A. <|state_sad|> câu B.` | token mới thêm vào vocab |
 
-Câu hỏi mở cần trả lời ở Pha 0: số slot thật. Config có `emotion_0..4` (5 slot); báo cáo trước ghi 8 slot. Nếu chỉ có 2 slot trống,
-trạng thái phải dùng token MỚI (mở rộng `text_vocab_size` 419, resize embedding, train embedding qua `--unfreeze`).
+**Đã trả lời ở Pha 0** (`phase0-findings.md`): 12 hàng trống (`emotion_0`, `emotion_4..7`, `style_3..9`), không cần mở rộng vocab.
+Token style đầu prompt đo được gần như không tác dụng, nên trạng thái cũng là **token giữa câu** đặt đầu mỗi đoạn, không phải token đầu prompt.
 
 ## Dữ liệu
 

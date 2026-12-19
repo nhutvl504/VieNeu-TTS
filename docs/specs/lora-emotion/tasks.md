@@ -1,9 +1,9 @@
 # LoRA cảm xúc cho VieNeu v3 Turbo: Tasks
 
 ## Pha 0: Kiểm tra khả thi (1–2 ngày, làm trên Mac được)
-- [ ] 0.1 Đọc vocab/tokenizer thật: số slot `emotion_*` còn trống, có `style_labels` hay không (R1, R2)
-- [ ] 0.2 Thử nghiệm không train: đặt `<|emotion_0|>`/`<|emotion_4|>` vào câu, nghe xem slot trống phát ra gì (kỳ vọng: không có nghĩa)
-- [ ] 0.3 Chốt thiết kế token trạng thái: dùng slot có sẵn hay thêm token mới (design.md, câu hỏi mở)
+- [x] 0.1 Đọc vocab/tokenizer thật: 12 hàng trống (`emotion_0`, `emotion_4..7`, `style_3..9`) + reserved, không cần mở rộng vocab (xem `phase0-findings.md`)
+- [x] 0.2 Thử không train: token style đầu prompt (kể cả đã train) không đổi cách đọc quá mức nhiễu; token trống giữa câu chỉ gây nhiễu loạn nhẹ
+- [x] 0.3 Chốt: trạng thái và sự kiện đều là token giữa câu trên 12 hàng trống; bắt buộc dữ liệu song song
 - [ ] 0.4 Chốt người nói và giấy đồng ý cho việc huấn luyện (R3.2)
 
 ## Pha 1: Dữ liệu (1–2 tuần, phần lớn là thu âm)
@@ -15,7 +15,7 @@
 
 ## Pha 2: Code + huấn luyện (1–2 tuần, cần GPU CUDA)
 - [ ] 2.1 `prepare_dataset.py`: cột `state`, chèn token trạng thái; thêm alias tag mới vào `_EMOTION_TAG_TO_K` (+ test)
-- [ ] 2.2 Mở rộng vocab nếu cần + `--unfreeze` embedding; test lưu/merge giữ đúng hàng embedding mới
+- [ ] 2.2 `--unfreeze` bảng embedding text (chỉ cập nhật 12 hàng trống, che gradient các hàng khác); test lưu/merge giữ đúng các hàng
 - [ ] 2.3 Chạy thử 1 trạng thái + 1 sự kiện trên tập nhỏ (30 phút) để kiểm pipeline (`acc_cb0` 0,2–0,4)
 - [ ] 2.4 Chạy đầy đủ; lưu checkpoint theo eval loss
 - [ ] 2.5 Merge model (`merge_lora.py`), đóng gói giọng (`make_voice.py`)
