@@ -55,6 +55,7 @@ class Unit:
     is_dialogue: bool = False
     paragraph_start: bool = False
     state: Optional[str] = None  # ten tag trang thai dang hieu luc ("happy", ...), dung de chon bien the giong
+    line: int = 0                # so thu tu dong/doan nguon (tieu de = -1)
 
 
 @dataclass
@@ -75,11 +76,13 @@ def plan(text: str, default: Tuple[float, float] = DEFAULT_STATE, title: str = "
     units: List[Unit] = []
     removed: List[str] = []
     if title.strip():
-        units.append(Unit(text=title.strip(), rate=default[0], temperature=default[1], paragraph_start=True))
+        units.append(Unit(text=title.strip(), rate=default[0], temperature=default[1], paragraph_start=True, line=-1))
+    line_no = -1
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
             continue
+        line_no += 1
         is_dialogue = bool(_DIALOGUE_RE.match(line))
         line = _DIALOGUE_RE.sub("", line, count=1)
         rate, temp = default
@@ -112,7 +115,7 @@ def plan(text: str, default: Tuple[float, float] = DEFAULT_STATE, title: str = "
                 continue
             units.append(Unit(text=out, rate=rate, temperature=temp, events=events,
                               pause_before=pending_pause, breath=pending_breath,
-                              is_dialogue=is_dialogue, paragraph_start=first, state=state_name))
+                              is_dialogue=is_dialogue, paragraph_start=first, state=state_name, line=line_no))
             pending_pause, pending_breath, first = 0.0, False, False
     return Plan(units=units, removed=removed)
 

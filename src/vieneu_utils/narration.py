@@ -154,10 +154,42 @@ def _pick_variant(voice: Union[None, str, Dict[str, Any]], state: Optional[str],
     return None
 
 
+def _timbre_weight(timbre: Union[str, float]) -> float:
+    if timbre == "base":
+        return 0.0
+    if timbre == "variant":
+        return 1.0
+    w = float(timbre)
+    if not 0.0 <= w <= 1.0:
+        raise ValueError("timbre phai la 'base', 'variant' hoac so trong [0, 1]")
+    return w
+
+
+def _variant_voice(tts: Any, vname: str, base: Any, w: float) -> Any:
+    """Giong cho cau co bien the: lay ``codes`` (mau ngu dieu) cua ref cam xuc; am sac (speaker_emb) tron
+    ``(1-w)*goc + w*bien_the``. w=0 giu nguyen am sac goc (dong nhat nhat), w=1 dung nguyen bien the
+    (cam xuc/cao do manh nhat nhung de nghe nhu nguoi khac)."""
+    vv = tts.get_preset_voice(vname)
+    if w >= 1.0 or not (isinstance(vv, dict) and isinstance(base, dict)) or base.get("speaker_emb") is None:
+        return vv
+    vv = dict(vv)
+    try:
+        b = np.asarray(base["speaker_emb"], dtype=np.float32)
+        x = np.asarray(vv["speaker_emb"], dtype=np.float32)
+        if b.shape != x.shape:
+            raise ValueError
+        m = (1 - w) * b + w * x
+        vv["speaker_emb"] = (m / (np.linalg.norm(m) + 1e-9) * np.linalg.norm(b)).astype(np.float32)
+    except (ValueError, TypeError):
+        vv["speaker_emb"] = base["speaker_emb"]
+    return vv
+
+
 def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None, *,
             title: str = "", default=DEFAULT_STATE, pacing: Optional[Pacing] = None,
             timeline: Optional[Sequence[Timing]] = None, sample_rate: Optional[int] = None,
-            variants: Optional[Dict[str, str]] = None, auto_variants: bool = True) -> NarrationResult:
+            variants: Optional[Dict[str, str]] = None, auto_variants: bool = True,
+            timbre: Union[str, float] = "base", join_line: bool = True) -> NarrationResult:
     """Doc ``text`` (co tag) bang ``tts`` va tra ve audio da dat nhip.
 
     ``voice``: ten preset (``"Quang Toản"``), dict giong, hoac None (giong mac dinh).
@@ -165,8 +197,12 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
     ``variants``: ``{"happy": "Ten giong happy", ...}`` - tag trang thai doi sang giong clone tu ref co cam xuc do.
     ``auto_variants``: neu bat, tu tim giong ten ``"<voice>/<state>"`` (vd ``"Quang Toản/happy"``). Cau co bien the dung
     giong do voi toc do 1.0 (ref da mang nhip va cao do); thieu bien the thi roi ve doi toc do + temperature.
+    ``timbre``: ``"base"`` (mac dinh) giu am sac giong goc cho cau bien the; ``"variant"`` dung am sac cua ref;
+    so trong [0, 1] tron giua hai (vd 0.5).
+    ``join_line``: sinh MOT LAN cac cau lien tiep cung dong va cung giong (ngu dieu lien mach, khong nghe nhu ghep).
     """
     pc = pacing or Pacing()
+    tw = _timbre_weight(timbre)
     sr = int(sample_rate or getattr(tts, "sample_rate", 48000))
     pl = plan(text, default=default, title=title)
     if timeline is not None and len(timeline) != len(pl.units):
@@ -175,23 +211,41 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
     available = _preset_ids(tts) if (variants or auto_variants) else set()
     used: Dict[int, str] = {}
 
-    chunks: List[tuple] = []  # (start_sample, audio)
-    cursor = 0.0
+    # 1) chon giong/temperature/toc do cho tung cau
+    picks = []
     for i, u in enumerate(pl.units):
         vname = _pick_variant(voice, u.state, variants, auto_variants, available)
         if vname:
             used[i] = vname
-            uv, temp, urate = tts.get_preset_voice(vname), default[1], 1.0
+            picks.append((vname, _variant_voice(tts, vname, v, tw), default[1], 1.0))
         else:
-            uv, temp, urate = v, u.temperature, u.rate
-        w = tighten(np.asarray(tts.infer(text=u.text, voice=uv, temperature=temp), dtype=np.float32), sr, pc)
+            picks.append((None, v, u.temperature, u.rate))
+
+    # 2) gom cau thanh nhom: cung dong, cung giong, cung temperature/toc do, khong co nghi/hit xen giua
+    groups: List[List[int]] = []
+    for i, u in enumerate(pl.units):
+        if (join_line and groups and not u.breath and u.pause_before == 0.0
+                and pl.units[groups[-1][-1]].line == u.line
+                and picks[groups[-1][-1]][0] == picks[i][0] and picks[groups[-1][-1]][2:] == picks[i][2:]):
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+
+    chunks: List[tuple] = []  # (start_sample, audio)
+    cursor = 0.0
+    for g in groups:
+        i, last = g[0], g[-1]
+        u = pl.units[i]
+        _, uv, temp, urate = picks[i]
+        gtext = " ".join(pl.units[k].text for k in g)
+        w = tighten(np.asarray(tts.infer(text=gtext, voice=uv, temperature=temp), dtype=np.float32), sr, pc)
         nat = len(w) / sr
         if timeline is not None:
             tm = timeline[i]
             event = bool(u.events)
-            target = max((tm.end - tm.start) + (tm.gap_before if event else 0.0), 0.2)
-            rate = float(np.clip(nat / target, pc.min_rate, pc.max_rate))
             start = tm.start - (tm.gap_before if event else 0.0)
+            target = max(timeline[last].end - start, 0.2)
+            rate = float(np.clip(nat / target, pc.min_rate, pc.max_rate))
             start = max(start, cursor + (0.15 if i else 0.0))
             prev_end = timeline[i - 1].end if i else 0.0
             breath_at = prev_end + pc.breath_lead

@@ -18,7 +18,7 @@ class FakeTTS:
         return [(f"desc {p}", p) for p in self.presets]
 
     def get_preset_voice(self, name=None):
-        return {"name": name}
+        return {"name": name, "speaker_emb": f"emb-{name}", "codes": f"codes-{name}"}
 
     def infer(self, text, voice=None, temperature=0.7, **kw):
         self.calls.append((text, voice, temperature))
@@ -51,7 +51,7 @@ def test_narrate_never_speaks_tags_and_returns_audio():
     assert r.sample_rate == SR and len(r.audio) > SR
     spoken = " ".join(c[0] for c in tts.calls)
     assert "happy" not in spoken and "chuckles" not in spoken and "[cười]" in spoken
-    assert tts.calls[0][1] == {"name": "Quang Toản"}
+    assert tts.calls[0][1]["name"] == "Quang Toản"
 
 
 def test_narrate_state_changes_temperature_and_duration():
@@ -72,7 +72,7 @@ def test_narrate_breath_adds_gap():
 def test_narrate_timeline_places_sentences_at_reference_starts():
     tts = FakeTTS()
     tl = [Timing(0.0, 1.2), Timing(3.0, 4.2)]
-    r = narrate(tts, "Câu một. Câu hai.", voice="v", timeline=tl)
+    r = narrate(tts, "Câu một. Câu hai.", voice="v", timeline=tl, join_line=False)
     a = r.audio
     assert abs(len(a) / SR - (4.2 + Pacing().tail)) < 0.6
     first_active = np.where(np.abs(a) > 1e-3)[0]
@@ -89,17 +89,17 @@ def test_narrate_timeline_length_mismatch_raises():
 def test_auto_variant_used_for_state_tag_with_neutral_rate_and_temp():
     tts = FakeTTS(presets=["Giong", "Giong/happy"])
     r = narrate(tts, "[happy] Vui quá.\nBình thường.", voice="Giong")
-    assert tts.calls[0][1] == {"name": "Giong/happy"}      # cau happy dung giong bien the
+    assert tts.calls[0][1]["codes"] == "codes-Giong/happy"  # cau happy dung ngu dieu bien the
     assert tts.calls[0][2] == 0.7                          # temperature mac dinh, khong phai 0.9
-    assert tts.calls[1][1] == {"name": "Giong"}
+    assert tts.calls[1][1]["name"] == "Giong"
     assert r.variants_used == {0: "Giong/happy"}
 
 
 def test_explicit_variants_override_and_missing_variant_falls_back():
     tts = FakeTTS(presets=["Giong", "Ref_vui"])
     narrate(tts, "[happy] Vui quá.\n[sad] Buồn quá.", voice="Giong", variants={"happy": "Ref_vui", "sad": "Khong_co"})
-    assert tts.calls[0][1] == {"name": "Ref_vui"}
-    assert tts.calls[1][1] == {"name": "Giong"} and tts.calls[1][2] == 0.7  # sad: roi ve doi toc do/temperature (0.7)
+    assert tts.calls[0][1]["codes"] == "codes-Ref_vui"
+    assert tts.calls[1][1]["name"] == "Giong" and tts.calls[1][2] == 0.7  # sad: roi ve doi toc do/temperature (0.7)
 
 
 def test_variant_sentence_keeps_natural_pace():
@@ -111,4 +111,42 @@ def test_variant_sentence_keeps_natural_pace():
 def test_auto_variants_can_be_disabled():
     tts = FakeTTS(presets=["G", "G/happy"])
     narrate(tts, "[happy] Vui quá.", voice="G", auto_variants=False)
-    assert tts.calls[0][1] == {"name": "G"}
+    assert tts.calls[0][1]["name"] == "G"
+
+
+def test_variant_keeps_base_timbre_by_default():
+    tts = FakeTTS(presets=["G", "G/happy"])
+    narrate(tts, "[happy] Vui quá.", voice="G")
+    v = tts.calls[0][1]
+    assert v["speaker_emb"] == "emb-G" and v["codes"] == "codes-G/happy"   # am sac goc + ngu dieu bien the
+    tts2 = FakeTTS(presets=["G", "G/happy"])
+    narrate(tts2, "[happy] Vui quá.", voice="G", timbre="variant")
+    assert tts2.calls[0][1]["speaker_emb"] == "emb-G/happy"
+
+
+def test_join_line_synthesizes_same_voice_sentences_together():
+    tts = FakeTTS(presets=["G", "G/happy"])
+    narrate(tts, "Một câu. Hai câu. [happy] Ba câu. Bốn câu.\nDòng khác.", voice="G")
+    assert [c[0] for c in tts.calls] == ["Một câu. Hai câu.", "Ba câu. Bốn câu.", "Dòng khác."]
+    tts2 = FakeTTS()
+    narrate(tts2, "Một câu. Hai câu.", voice="G", join_line=False)
+    assert len(tts2.calls) == 2
+
+
+def test_join_line_breaks_on_breath_or_pause():
+    tts = FakeTTS()
+    narrate(tts, "Một câu. [inhales deeply] Hai câu.", voice="G")
+    assert len(tts.calls) == 2
+
+
+def test_timbre_blend_mixes_embeddings_and_validates():
+    class EmbTTS(FakeTTS):
+        def get_preset_voice(self, name=None):
+            e = np.array([1.0, 0.0], np.float32) if name == "G" else np.array([0.0, 1.0], np.float32)
+            return {"name": name, "speaker_emb": e, "codes": f"codes-{name}"}
+    tts = EmbTTS(presets=["G", "G/happy"])
+    narrate(tts, "[happy] Vui quá.", voice="G", timbre=0.5)
+    e = tts.calls[0][1]["speaker_emb"]
+    assert e[0] == pytest.approx(e[1]) and np.linalg.norm(e) == pytest.approx(1.0, rel=1e-5)
+    with pytest.raises(ValueError):
+        narrate(EmbTTS(presets=["G"]), "Câu.", voice="G", timbre=2)
