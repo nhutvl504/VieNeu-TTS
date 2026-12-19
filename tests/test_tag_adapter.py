@@ -61,3 +61,20 @@ def test_clean_text():
 def test_unit_records_active_state_name():
     p = plan("[thoughtful] Một. [happy] Hai.\nBa.")
     assert [u.state for u in p.units] == ["thoughtful", "happy", None]
+
+
+
+def test_prosody_tags_set_pitch_gain_and_split_mid_sentence():
+    from vieneu_utils.tag_adapter import PROSODY_TAGS
+    p = plan("[warmly] Giữa đám đông, ôm chầm lấy anh, [softly] thì thầm: Anh về rồi.")
+    assert [u.state for u in p.units][:2] == ["warmly", "softly"]
+    assert p.units[0].text.endswith("anh,") and p.units[1].text.startswith("thì thầm")
+    assert (p.units[1].pitch_st, p.units[1].gain_db) == PROSODY_TAGS["softly"][2:]
+    assert p.removed == []
+
+
+def test_gasps_is_breath_of_kind_gasp_and_laughing_keeps_event_and_prosody():
+    u = plan("[gasps] Đột nhiên!").units[0]
+    assert u.breath and u.breath_kind == "gasp" and u.pitch_st > 0
+    v = plan("[laughing] Nhóm bạn cười vang.").units[0]
+    assert "[cười]" in v.text and v.state == "laughing" and v.pitch_st > 0

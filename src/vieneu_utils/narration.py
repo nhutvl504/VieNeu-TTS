@@ -33,6 +33,9 @@ class Pacing:
     micro_breath_db: Optional[float] = -52.0  # hoi tho nhe truoc doan moi khi nghi >= micro_breath_min_gap; None = tat
     micro_breath_duration: float = 0.35
     micro_breath_min_gap: float = 0.45
+    max_pitch_shift: float = 3.0            # ban cung; doi cao do lon hon nghe meo
+    gasp_duration: float = 0.32
+    gasp_level_db: float = -34.0
     room_reverb_db: Optional[float] = None  # muc tieng vang phong nho (dB so voi tieng goc), vd -22; None = tat
     room_rt60: float = 0.35                 # thoi gian vang (giay)
     max_inner_silence: float = 0.45  # khoang lang trong cau dai hon muc nay se bi rut
@@ -170,6 +173,17 @@ def synth_breath(sr: int, duration: float = 0.88, level_db: float = -42.4, seed:
     return (x / (np.sqrt((x ** 2).mean()) + 1e-9) * 10 ** (level_db / 20)).astype(np.float32)
 
 
+def shift_pitch(w: np.ndarray, sr: int, semitones: float) -> np.ndarray:
+    """Doi cao do giu nguyen do dai (librosa). Khong co librosa thi tra nguyen ban."""
+    if abs(semitones) < 0.05:
+        return w
+    try:
+        import librosa
+    except ImportError:  # pragma: no cover
+        return w
+    return librosa.effects.pitch_shift(w.astype(np.float32), sr=sr, n_steps=semitones).astype(np.float32)
+
+
 def change_speed(w: np.ndarray, rate: float) -> np.ndarray:
     """Doi toc do giu nguyen cao do (rate > 1 nhanh hon). Can librosa; khong co thi tra nguyen ban."""
     if abs(rate - 1.0) < 1e-3:
@@ -275,9 +289,9 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
         vname = _pick_variant(voice, u.state, variants, auto_variants, available)
         if vname:
             used[i] = vname
-            picks.append((vname, _variant_voice(tts, vname, v, tw), default[1], 1.0))
+            picks.append((vname, _variant_voice(tts, vname, v, tw), default[1], 1.0, 0.0, u.gain_db))
         else:
-            picks.append((None, v, u.temperature, u.rate))
+            picks.append((None, v, u.temperature, u.rate, u.pitch_st, u.gain_db))
 
     # 2) gom cau thanh nhom: cung dong, cung giong, cung temperature/toc do, khong co nghi/hit xen giua
     groups: List[List[int]] = []
@@ -294,7 +308,7 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
     for g in groups:
         i, last = g[0], g[-1]
         u = pl.units[i]
-        _, uv, temp, urate = picks[i]
+        _, uv, temp, urate, upitch, ugain = picks[i]
         gtext = " ".join(pl.units[k].text for k in g)
         w = tighten(np.asarray(tts.infer(text=gtext, voice=uv, temperature=temp), dtype=np.float32), sr, pc)
         nat = len(w) / sr
@@ -311,6 +325,8 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
             rate = float(np.clip(urate, pc.min_rate, pc.max_rate))
             if i == 0:
                 gap = 0.0
+            elif u.breath and u.breath_kind == "gasp":
+                gap = max(u.pause_before, pc.gasp_duration + 0.25)
             elif u.breath:
                 gap = max(u.pause_before, pc.breath_lead + pc.breath_duration + pc.breath_tail)
             else:
@@ -318,8 +334,13 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
                 gap = base + u.pause_before
             start = cursor + gap
             breath_at = cursor + pc.breath_lead
-        y = _rms_norm(change_speed(w, rate), pc.target_rms_db)
-        if u.breath and i > 0:
+        y = _rms_norm(change_speed(w, rate), pc.target_rms_db + ugain)
+        if upitch:
+            y = shift_pitch(y, sr, float(np.clip(upitch, -pc.max_pitch_shift, pc.max_pitch_shift)))
+        if u.breath and i > 0 and u.breath_kind == "gasp":
+            chunks.append((max(start - pc.gasp_duration - 0.05, cursor + 0.05),
+                           synth_breath(sr, pc.gasp_duration, pc.gasp_level_db, seed=200 + i)))
+        elif u.breath and i > 0:
             chunks.append((breath_at, synth_breath(sr, pc.breath_duration, pc.breath_level_db)))
         elif (pc.micro_breath_db is not None and i > 0 and u.paragraph_start and not u.events
               and start - cursor >= pc.micro_breath_min_gap):

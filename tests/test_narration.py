@@ -183,3 +183,14 @@ def test_room_reverb_extends_tail_only_when_enabled():
     a = narrate(FakeTTS(), "Câu.", voice="v").audio
     b = narrate(FakeTTS(), "Câu.", voice="v", pacing=Pacing(room_reverb_db=-22.0)).audio
     assert len(b) > len(a)
+
+
+
+def test_prosody_tag_changes_level_and_pitch_shift_is_capped(monkeypatch):
+    import vieneu_utils.narration as nar
+    seen = []
+    monkeypatch.setattr(nar, "shift_pitch", lambda y, sr, st: (seen.append(st), y)[1])
+    loud = narrate(FakeTTS(), "[shouting] Chúc mừng!", voice="v", pacing=Pacing(room_tone_db=None, micro_breath_db=None)).audio
+    soft = narrate(FakeTTS(), "[tenderly] Chúc mừng!", voice="v", pacing=Pacing(room_tone_db=None, micro_breath_db=None)).audio
+    assert np.sqrt((loud ** 2).mean()) > np.sqrt((soft ** 2).mean())
+    assert seen[0] == 3.0                       # +15.7 bi kep ve max_pitch_shift
