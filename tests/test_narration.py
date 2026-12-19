@@ -38,9 +38,11 @@ def test_tighten_trims_edges_and_caps_inner_silence():
 
 
 def test_synth_breath_level_and_length():
-    b = synth_breath(SR, 0.9, -27.0)
-    assert len(b) == int(0.9 * SR)
-    assert 20 * np.log10(np.abs(b).max()) == pytest.approx(-27.0, abs=0.5)
+    b = synth_breath(SR, 0.88, -42.4)
+    assert len(b) == int(0.88 * SR)
+    assert 20 * np.log10(np.sqrt((b ** 2).mean())) == pytest.approx(-42.4, abs=0.3)
+    assert np.abs(b[: int(0.005 * SR)]).max() < np.abs(b).max() * 0.2   # tang tu tu, khong bat ngo
+    assert np.abs(b[-int(0.01 * SR):]).max() < np.abs(b).max() * 0.05   # tat dan ve 0
 
 
 def test_narrate_never_speaks_tags_and_returns_audio():

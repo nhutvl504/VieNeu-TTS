@@ -29,8 +29,10 @@ class Pacing:
     max_inner_silence: float = 0.45  # khoang lang trong cau dai hon muc nay se bi rut
     keep_inner_silence: float = 0.34
     trim_rel_db: float = -38.0       # nguong im lang so voi dinh cua cau
-    breath_duration: float = 0.9
-    breath_peak_db: float = -27.0
+    breath_duration: float = 0.88
+    breath_lead: float = 0.5         # tieng hit bat dau sau loi noi truoc 0.5s (ElevenLabs: 0.52s)
+    breath_tail: float = 0.2         # nghi them sau tieng hit truoc khi vao cau
+    breath_level_db: float = -42.4   # RMS dBFS; ElevenLabs: ~22 dB duoi loi noi (RMS -20)
     target_rms_db: float = -20.0
     tail: float = 0.3
 
@@ -83,17 +85,32 @@ def tighten(w: np.ndarray, sr: int, p: Pacing = Pacing()) -> np.ndarray:
     return np.concatenate([pad, *out, pad]).astype(np.float32)
 
 
-def synth_breath(sr: int, duration: float = 0.9, peak_db: float = -27.0, seed: int = 7) -> np.ndarray:
-    """Tieng hit tong hop: nhieu loc 700-5000 Hz, bao ngoai tang cham roi tat nhanh."""
-    from scipy.signal import butter, sosfiltfilt
+# Tham so fit theo tieng hit trong ban ElevenLabs (xem prosody_eval.breath_distance): sai so pho+bao ngoai 4.5 dB,
+# so voi 22.4 dB cua ban nhieu loc 700-5000Hz cu.
+_BREATH_F_LO, _BREATH_F_HI, _BREATH_SLOPE = 211.0, 5955.0, -0.6   # Hz, Hz, dB/octave quanh 1kHz
+_BREATH_ATTACK, _BREATH_DECAY_DB, _BREATH_RELEASE = 0.07, 10.5, 0.30
+
+
+def synth_breath(sr: int, duration: float = 0.88, level_db: float = -42.4, seed: int = 7) -> np.ndarray:
+    """Tieng hit tong hop: nhieu trang tao hinh pho (211-5955Hz), tang nhanh (7%), giam 10.5 dB roi tat (30% cuoi).
+
+    ``level_db`` la muc RMS (dBFS) cua tieng hit; ElevenLabs dat ~ -42 dB so voi loi noi ~ -20 dB.
+    """
+    n = max(int(sr * duration), 8)
     rng = np.random.default_rng(seed)
-    n = int(sr * duration)
-    hi = min(5000, sr / 2 - 100)
-    x = sosfiltfilt(butter(4, [700, hi], btype="band", fs=sr, output="sos"), rng.standard_normal(n))
+    X = np.fft.rfft(rng.standard_normal(n))
+    f = np.fft.rfftfreq(n, 1 / sr)
+    H = 10 ** (_BREATH_SLOPE * np.log2(np.maximum(f, 40) / 1000) / 20)
+    H = H / np.sqrt(1 + (f / _BREATH_F_HI) ** 16) / np.sqrt(1 + (_BREATH_F_LO / np.maximum(f, 1)) ** 8)
+    x = np.fft.irfft(X * H, n)
     t = np.linspace(0, 1, n)
-    env = np.where(t < 0.7, np.sin(0.5 * np.pi * t / 0.7) ** 2, np.cos(0.5 * np.pi * (t - 0.7) / 0.3) ** 2)
+    atk, rel = _BREATH_ATTACK, _BREATH_RELEASE
+    env_db = np.where(t < atk, -30 * (1 - t / atk), -_BREATH_DECAY_DB * ((t - atk) / (1 - atk - rel)).clip(0, 1))
+    env = 10 ** (env_db / 20)
+    tail = t > 1 - rel
+    env[tail] *= np.linspace(1, 0, int(tail.sum())) ** 2
     x = x * env
-    return (x / (np.abs(x).max() + 1e-9) * 10 ** (peak_db / 20)).astype(np.float32)
+    return (x / (np.sqrt((x ** 2).mean()) + 1e-9) * 10 ** (level_db / 20)).astype(np.float32)
 
 
 def change_speed(w: np.ndarray, rate: float) -> np.ndarray:
@@ -177,21 +194,21 @@ def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None,
             start = tm.start - (tm.gap_before if event else 0.0)
             start = max(start, cursor + (0.15 if i else 0.0))
             prev_end = timeline[i - 1].end if i else 0.0
-            breath_at = prev_end + max((tm.start - prev_end - pc.breath_duration) / 2, 0.2)
+            breath_at = prev_end + pc.breath_lead
         else:
             rate = float(np.clip(urate, pc.min_rate, pc.max_rate))
             if i == 0:
                 gap = 0.0
             elif u.breath:
-                gap = max(u.pause_before, pc.breath_duration + 0.4)
+                gap = max(u.pause_before, pc.breath_lead + pc.breath_duration + pc.breath_tail)
             else:
                 base = (pc.dialogue_gap if u.is_dialogue else pc.paragraph_gap) if u.paragraph_start else pc.sentence_gap
                 gap = base + u.pause_before
             start = cursor + gap
-            breath_at = cursor + 0.2
+            breath_at = cursor + pc.breath_lead
         y = _rms_norm(change_speed(w, rate), pc.target_rms_db)
         if u.breath and i > 0:
-            chunks.append((breath_at, synth_breath(sr, pc.breath_duration, pc.breath_peak_db)))
+            chunks.append((breath_at, synth_breath(sr, pc.breath_duration, pc.breath_level_db)))
         chunks.append((start, y))
         cursor = start + len(y) / sr
 
