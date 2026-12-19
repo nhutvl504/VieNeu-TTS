@@ -1,0 +1,173 @@
+"""Doc truyen/podcast nhieu cau bang VieNeu: xu ly tag, nhip, khoang nghi, tieng hit.
+
+Dung ``narrate(tts, text, voice="Quang Toản")``. Tag kieu ElevenLabs duoc doi qua ``tag_adapter``; moi cau duoc
+sinh rieng, cat im lang thua, chinh toc do theo trang thai (hoac theo ``timeline`` tham chieu), roi dat vao dong
+thoi gian voi khoang nghi on dinh.
+
+Che do ``timeline``: neu co bang thoi gian cua mot ban doc tham chieu (vd ElevenLabs), moi cau duoc dat dung
+moc bat dau va keo/gian den thoi luong tuong ung (kep trong ``Pacing.min_rate..max_rate``).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Union
+
+import numpy as np
+
+from .tag_adapter import DEFAULT_STATE, Unit, plan
+
+
+@dataclass
+class Pacing:
+    sentence_gap: float = 0.40       # trung binh ElevenLabs: 0.39s
+    paragraph_gap: float = 0.55
+    dialogue_gap: float = 0.45
+    event_lead: float = 0.15
+    min_rate: float = 0.85
+    max_rate: float = 1.18
+    edge_pad: float = 0.06
+    max_inner_silence: float = 0.45  # khoang lang trong cau dai hon muc nay se bi rut
+    keep_inner_silence: float = 0.34
+    trim_rel_db: float = -38.0       # nguong im lang so voi dinh cua cau
+    breath_duration: float = 0.9
+    breath_peak_db: float = -27.0
+    target_rms_db: float = -20.0
+    tail: float = 0.3
+
+
+@dataclass
+class Timing:
+    """Moc thoi gian (giay) cua mot cau trong ban tham chieu."""
+    start: float
+    end: float
+    gap_before: float = 0.0
+
+
+@dataclass
+class NarrationResult:
+    audio: np.ndarray
+    sample_rate: int
+    units: List[Unit] = field(default_factory=list)
+    removed_tags: List[str] = field(default_factory=list)
+
+
+def tighten(w: np.ndarray, sr: int, p: Pacing = Pacing()) -> np.ndarray:
+    """Cat im lang dau/cuoi cau (chua ``edge_pad``) va rut khoang lang trong cau qua dai."""
+    hop = max(int(sr * 0.01), 1)
+    n = len(w) // hop
+    if n == 0:
+        return w.astype(np.float32)
+    fr = w[: n * hop].reshape(n, hop)
+    db = 20 * np.log10(np.sqrt((fr ** 2).mean(1)) + 1e-9)
+    act = db > (db.max() + p.trim_rel_db)
+    idx = np.where(act)[0]
+    if len(idx) == 0:
+        return w.astype(np.float32)
+    out, i = [], int(idx[0])
+    last = int(idx[-1])
+    while i <= last:
+        j = i
+        if act[i]:
+            while j <= last and act[j]:
+                j += 1
+            out.append(w[i * hop: j * hop])
+        else:
+            while j <= last and not act[j]:
+                j += 1
+            run = (j - i) * hop
+            keep = int(p.keep_inner_silence * sr) if run > p.max_inner_silence * sr else run
+            out.append(w[i * hop: i * hop + keep])
+        i = j
+    pad = np.zeros(int(p.edge_pad * sr), dtype=np.float32)
+    return np.concatenate([pad, *out, pad]).astype(np.float32)
+
+
+def synth_breath(sr: int, duration: float = 0.9, peak_db: float = -27.0, seed: int = 7) -> np.ndarray:
+    """Tieng hit tong hop: nhieu loc 700-5000 Hz, bao ngoai tang cham roi tat nhanh."""
+    from scipy.signal import butter, sosfiltfilt
+    rng = np.random.default_rng(seed)
+    n = int(sr * duration)
+    hi = min(5000, sr / 2 - 100)
+    x = sosfiltfilt(butter(4, [700, hi], btype="band", fs=sr, output="sos"), rng.standard_normal(n))
+    t = np.linspace(0, 1, n)
+    env = np.where(t < 0.7, np.sin(0.5 * np.pi * t / 0.7) ** 2, np.cos(0.5 * np.pi * (t - 0.7) / 0.3) ** 2)
+    x = x * env
+    return (x / (np.abs(x).max() + 1e-9) * 10 ** (peak_db / 20)).astype(np.float32)
+
+
+def change_speed(w: np.ndarray, rate: float) -> np.ndarray:
+    """Doi toc do giu nguyen cao do (rate > 1 nhanh hon). Can librosa; khong co thi tra nguyen ban."""
+    if abs(rate - 1.0) < 1e-3:
+        return w
+    try:
+        import librosa
+    except ImportError:  # pragma: no cover
+        return w
+    return librosa.effects.time_stretch(w.astype(np.float32), rate=rate)
+
+
+def _rms_norm(w: np.ndarray, db: float) -> np.ndarray:
+    r = np.sqrt((w ** 2).mean()) + 1e-9
+    return (w * 10 ** ((db - 20 * np.log10(r)) / 20)).astype(np.float32)
+
+
+def _resolve_voice(tts: Any, voice: Union[None, str, Dict[str, Any]]) -> Any:
+    if isinstance(voice, dict):
+        return voice
+    return tts.get_preset_voice(voice)  # ten preset, hoac None -> giong mac dinh
+
+
+def narrate(tts: Any, text: str, voice: Union[None, str, Dict[str, Any]] = None, *,
+            title: str = "", default=DEFAULT_STATE, pacing: Optional[Pacing] = None,
+            timeline: Optional[Sequence[Timing]] = None, sample_rate: Optional[int] = None) -> NarrationResult:
+    """Doc ``text`` (co tag) bang ``tts`` va tra ve audio da dat nhip.
+
+    ``voice``: ten preset (``"Quang Toản"``), dict giong, hoac None (giong mac dinh).
+    ``timeline``: tuy chon, phai cung so cau voi ``plan(text, title=title).units``.
+    """
+    pc = pacing or Pacing()
+    sr = int(sample_rate or getattr(tts, "sample_rate", 48000))
+    pl = plan(text, default=default, title=title)
+    if timeline is not None and len(timeline) != len(pl.units):
+        raise ValueError(f"timeline co {len(timeline)} cau nhung van ban co {len(pl.units)} cau")
+    v = _resolve_voice(tts, voice)
+
+    chunks: List[tuple] = []  # (start_sample, audio)
+    cursor = 0.0
+    for i, u in enumerate(pl.units):
+        w = tighten(np.asarray(tts.infer(text=u.text, voice=v, temperature=u.temperature), dtype=np.float32), sr, pc)
+        nat = len(w) / sr
+        if timeline is not None:
+            tm = timeline[i]
+            event = bool(u.events)
+            target = max((tm.end - tm.start) + (tm.gap_before if event else 0.0), 0.2)
+            rate = float(np.clip(nat / target, pc.min_rate, pc.max_rate))
+            start = tm.start - (tm.gap_before if event else 0.0)
+            start = max(start, cursor + (0.15 if i else 0.0))
+            prev_end = timeline[i - 1].end if i else 0.0
+            breath_at = prev_end + max((tm.start - prev_end - pc.breath_duration) / 2, 0.2)
+        else:
+            rate = float(np.clip(u.rate, pc.min_rate, pc.max_rate))
+            if i == 0:
+                gap = 0.0
+            elif u.breath:
+                gap = max(u.pause_before, pc.breath_duration + 0.4)
+            else:
+                base = (pc.dialogue_gap if u.is_dialogue else pc.paragraph_gap) if u.paragraph_start else pc.sentence_gap
+                gap = base + u.pause_before
+            start = cursor + gap
+            breath_at = cursor + 0.2
+        y = _rms_norm(change_speed(w, rate), pc.target_rms_db)
+        if u.breath and i > 0:
+            chunks.append((breath_at, synth_breath(sr, pc.breath_duration, pc.breath_peak_db)))
+        chunks.append((start, y))
+        cursor = start + len(y) / sr
+
+    total = int((cursor + pc.tail) * sr)
+    canvas = np.zeros(total, dtype=np.float32)
+    for s, a in chunks:
+        s0 = int(s * sr)
+        if s0 + len(a) > len(canvas):
+            canvas = np.pad(canvas, (0, s0 + len(a) - len(canvas)))
+        canvas[s0:s0 + len(a)] += a
+    return NarrationResult(audio=canvas, sample_rate=sr, units=pl.units, removed_tags=pl.removed)
