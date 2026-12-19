@@ -43,16 +43,18 @@ def main():
     tts = Vieneu()
     if a.voice not in {vid for _, vid in tts.list_preset_voices()}:
         sys.exit(f"Khong co giong goc '{a.voice}'.")
-    clips = sorted(Path(a.clips_dir).glob("*.wav"))
+    clips = sorted(p for p in Path(a.clips_dir).iterdir() if p.suffix.lower() in (".wav", ".mp3", ".flac"))
     if not clips:
-        sys.exit("Khong thay file .wav nao.")
+        sys.exit("Khong thay file .wav/.mp3/.flac nao.")
     for c in clips:
         state = c.stem.lower()
         info = sf.info(str(c))
         dur = info.frames / info.samplerate
-        if not 3.0 <= dur <= 8.5:
-            print(f"BO QUA {c.name}: {dur:.1f}s (can 3-8 giay)")
+        if dur < 3.0:
+            print(f"BO QUA {c.name}: {dur:.1f}s (can it nhat 3 giay)")
             continue
+        if dur > 8.5:
+            print(f"LUU Y {c.name}: {dur:.1f}s, VieNeu chi dung 8 giay dau")
         tts.add_voice(f"{a.voice}/{state}", c, denoise=a.denoise, gender=tts.get_preset_voice(a.voice).get("gender", ""),
                       description=f"{a.voice} - {state}")
         print(f"OK {a.voice}/{state} ({dur:.1f}s)")
