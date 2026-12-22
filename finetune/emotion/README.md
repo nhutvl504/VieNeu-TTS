@@ -14,6 +14,9 @@ Known limits: loudness does not change (the data was loudness-normalised), switc
 middle of a paragraph works for 2 of 3 test paragraphs only (36 concatenated clips, 5% of the data),
 and the merged model runs through PyTorch only (no ONNX export). Measured on 6 sentences, one run each.
 
+**How to use the tokens (Vietnamese): [USAGE.md](USAGE.md)** — token table, code example, per-voice results,
+limits and the mapping from ElevenLabs-style tags.
+
 ## What is here
 
 | File | Purpose |
