@@ -66,6 +66,10 @@ def parse_args():
     ap.add_argument("--audio-loss-weight", type=float, default=8.0)
     ap.add_argument("--grad-checkpoint", action="store_true", help="backbone gradient checkpointing (less VRAM)")
     ap.add_argument("--no-bf16", action="store_true", help="disable bf16 autocast")
+    ap.add_argument("--device", default="auto", help="auto (cuda > mps > cpu), cuda, mps or cpu")
+    ap.add_argument("--train-token-rows", default="",
+                    help="comma-separated text token ids whose embedding rows are trained (e.g. 12,13); other rows stay frozen")
+    ap.add_argument("--row-lr", type=float, default=0.0, help="learning rate for --train-token-rows (0 = same as --lr)")
     # bookkeeping
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--eval-every", type=int, default=100)
@@ -92,9 +96,17 @@ def evaluate(model, loader, device, autocast, args):
 def main() -> None:
     args = parse_args()
     rng = np.random.default_rng(args.seed); torch.manual_seed(args.seed)
-    if not torch.cuda.is_available():
-        raise SystemExit("LoRA training needs a CUDA GPU.")
-    device = torch.device("cuda")
+    if args.device == "auto":
+        dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+    else:
+        dev = args.device
+    if dev == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("--device cuda but no CUDA GPU.")
+    device = torch.device(dev)
+    if dev != "cuda" and not args.no_bf16:
+        print(f"device {dev}: bf16 autocast off (fp32)")
+        args.no_bf16 = True
+    print(f"device: {dev}")
     out_dir = safe_path(Path(args.output_dir) / args.run)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "train_args.json").write_text(json.dumps(vars(args), indent=1), encoding="utf-8")
@@ -113,6 +125,16 @@ def main() -> None:
     unfreeze = [s.strip() for s in args.unfreeze.split(",") if s.strip()]
     peft_model = attach_lora(model, r=args.r, alpha=args.alpha, dropout=args.dropout,
                              target=args.target, unfreeze=unfreeze)
+    row_param = None
+    rows_ids = [int(x) for x in args.train_token_rows.split(",") if x.strip()]
+    if rows_ids:
+        emb = getattr(model, "text_embeddings", None) or model.semantic_backbone.embed_tokens
+        row_param = emb.weight
+        row_param.requires_grad_(True)
+        mask = torch.zeros(row_param.shape[0], 1, device=row_param.device, dtype=row_param.dtype)
+        mask[rows_ids] = 1.0
+        row_param.register_hook(lambda g: g * mask)       # chi cac hang chon moi nhan gradient
+        print(f"train embedding rows {rows_ids} of {tuple(row_param.shape)}")
     n_train = sum(p.numel() for p in trainable_parameters(model))
     n_all = sum(p.numel() for p in model.parameters())
     print(f"trainable params: {n_train/1e6:.2f}M / {n_all/1e6:.1f}M ({100*n_train/n_all:.2f}%)  target={args.target} unfreeze={unfreeze}")
@@ -126,7 +148,7 @@ def main() -> None:
     train_ds = mk(train_rows)
     eval_ds = mk(eval_rows) if eval_rows else None
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False,
-                              num_workers=args.num_workers, collate_fn=train_ds.collate, pin_memory=True)
+                              num_workers=args.num_workers, collate_fn=train_ds.collate, pin_memory=(device.type == "cuda"))
     eval_loader = (DataLoader(eval_ds, batch_size=args.batch_size, shuffle=False, collate_fn=eval_ds.collate)
                    if eval_ds else None)
     steps_per_epoch = math.ceil(len(train_loader) / args.grad_accum)
@@ -135,10 +157,14 @@ def main() -> None:
           f"{steps_per_epoch} steps/epoch | {total_steps} total steps | effective batch {args.batch_size * args.grad_accum}")
 
     # ── optimiser ──
-    optim = torch.optim.AdamW(list(trainable_parameters(model)), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
+    others = [p for p in trainable_parameters(model) if p is not row_param]
+    groups = [{"params": others, "weight_decay": args.weight_decay}]
+    if row_param is not None:   # khong weight decay: neu co, AdamW se lam teo moi hang (ke ca hang dong bang)
+        groups.append({"params": [row_param], "weight_decay": 0.0, "lr": args.row_lr or args.lr})
+    optim = torch.optim.AdamW(groups, lr=args.lr, betas=(0.9, 0.95))
     sched = get_scheduler("cosine", optim, num_warmup_steps=math.ceil(total_steps * args.warmup_ratio), num_training_steps=total_steps)
     use_bf16 = not args.no_bf16
-    autocast = lambda: torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16)
+    autocast = lambda: torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16)
 
     if eval_loader:
         l0, a0 = evaluate(model, eval_loader, device, autocast, args)
